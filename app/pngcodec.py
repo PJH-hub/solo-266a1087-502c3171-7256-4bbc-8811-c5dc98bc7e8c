@@ -4,11 +4,17 @@
 压缩/解压使用 zlib（PNG 标准规定的 DEFLATE），其余结构（签名、块、
 CRC、滤波、IHDR/IDAT/IEND 语义）全部由本模块自行实现。
 
-解码为流式：解压按行推进，像素缓冲只保留“当前行 + 上一行”，
-不随图像高度增长。只有完整校验到 IEND（含全部 CRC、解压长度与
-尺寸核对）之后，调用方才算拿到可信结果。
+解码为流式：
+
+- 输入既可以是字节串，也可以是任意二进制文件对象（如上传流），
+  块按 64KiB 增量读取，**不会把整个 IDAT 读进内存**，因此单个
+  IDAT 即使有十几 MiB，解码侧占用也与 IDAT 大小无关；
+- 解压按行推进，像素缓冲只保留“当前行 + 上一行”，不随图像高度增长；
+- CRC 随读随算，只有完整校验到 IEND（含全部 CRC、解压长度与
+  尺寸核对）之后，调用方才算拿到可信结果。
 """
 
+import io
 import struct
 import zlib
 
@@ -17,6 +23,9 @@ PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 # 防御性上限（避免解压炸弹），对印前版样足够大
 MAX_DIMENSION = 100_000
 MAX_PIXELS = 100_000_000
+
+# 单次读取/喂给 zlib 的最大块：有界小缓冲，与 IDAT 总大小无关
+READ_CHUNK = 64 * 1024
 
 __all__ = [
     "PNGError",
@@ -96,13 +105,22 @@ def _pack_chunk(ctype, payload):
 
 
 class PNGImage:
-    """一张待解码的 PNG。构造时校验签名与 IHDR；rows() 返回行生成器，
-    生成器耗尽时即完成到 IEND 的全部校验。"""
+    """一张待解码的 PNG。
 
-    def __init__(self, data, label=""):
-        if not isinstance(data, (bytes, bytearray, memoryview)):
-            raise TypeError("PNG 数据应为字节串")
-        self._data = bytes(data)
+    source 可以是 bytes/bytearray/memoryview，也可以是任意二进制
+    文件对象（需支持 read/tell，如上传用的 SpooledTemporaryFile）。
+    构造时校验签名与 IHDR；rows() 返回行生成器，生成器耗尽时即
+    完成到 IEND 的全部校验。整个过程不缓存完整 IDAT 数据。
+    """
+
+    def __init__(self, source, label=""):
+        if isinstance(source, (bytes, bytearray, memoryview)):
+            # BytesIO 只持有引用，不复制底层字节
+            self._f = io.BytesIO(bytes(source))
+        elif hasattr(source, "read") and hasattr(source, "tell"):
+            self._f = source
+        else:
+            raise TypeError("PNG 输入应为字节串或二进制文件对象")
         self._label = label
         self.width = 0
         self.height = 0
@@ -122,52 +140,56 @@ class PNGImage:
             return "0x" + ctype.hex()
         return s if s.isprintable() else "0x" + ctype.hex()
 
-    def _read_chunk(self, pos):
-        """读取并校验一个块，返回 (类型, 数据, 下一块偏移)。CRC 在此校验。"""
-        data = self._data
-        if pos + 8 > len(data):
-            raise self._err(
-                f"文件截断：偏移 0x{pos:X} 处需要 8 字节块头，"
-                f"文件仅剩 {len(data) - pos} 字节（缺少后续块或 IEND）",
-                pos,
-            )
-        (length,) = struct.unpack_from(">I", data, pos)
-        ctype = bytes(data[pos + 4 : pos + 8])
-        end = pos + 12 + length
-        if end > len(data):
-            raise self._err(
-                f"文件截断：{self._cname(ctype)} 块声明数据 {length} 字节，"
-                f"但文件自该块起仅剩 {len(data) - pos} 字节",
-                pos,
-            )
-        payload = data[pos + 8 : pos + 8 + length]
-        (crc_file,) = struct.unpack_from(">I", data, pos + 8 + length)
-        crc_calc = zlib.crc32(payload, zlib.crc32(ctype)) & 0xFFFFFFFF
+    def _read_exact(self, n):
+        """恰好读 n 字节；不足即截断，报错偏移为当前文件位置。"""
+        chunks = []
+        got = 0
+        while got < n:
+            part = self._f.read(min(READ_CHUNK, n - got))
+            if not part:
+                off = self._f.tell()
+                raise self._err(
+                    f"文件截断：偏移 0x{off:X} 处还需 {n - got} 字节，"
+                    "但文件已结束（缺少后续块或 IEND）",
+                    off,
+                )
+            chunks.append(part)
+            got += len(part)
+        return b"".join(chunks) if len(chunks) > 1 else chunks[0]
+
+    def _read_chunk_header(self):
+        """读取块头（8 字节），返回 (类型, 声明长度, 块起始偏移)。"""
+        pos = self._f.tell()
+        head = self._read_exact(8)
+        (length,) = struct.unpack_from(">I", head, 0)
+        ctype = bytes(head[4:8])
+        return ctype, length, pos
+
+    def _check_crc(self, ctype, crc_calc, crc_off):
+        (crc_file,) = struct.unpack(">I", self._read_exact(4))
         if crc_calc != crc_file:
             raise self._err(
-                f"CRC 校验失败：{self._cname(ctype)} 块（块起始偏移 0x{pos:X}），"
+                f"CRC 校验失败：{self._cname(ctype)} 块（CRC 字段偏移 0x{crc_off:X}），"
                 f"文件记录 0x{crc_file:08X}，实算 0x{crc_calc:08X}",
-                pos + 8 + length,
+                crc_off,
             )
-        return ctype, payload, end
 
     def _read_header(self):
-        data = self._data
-        if len(data) < 8:
-            raise self._err(
-                f"文件截断：仅 {len(data)} 字节，不足 PNG 签名所需的 8 字节", 0
-            )
-        if data[:8] != PNG_SIGNATURE:
+        sig = self._read_exact(8)
+        if sig != PNG_SIGNATURE:
             raise self._err("签名错误：文件头不是有效的 PNG 签名", 0)
-        ctype, payload, pos = self._read_chunk(8)
+        ctype, length, pos = self._read_chunk_header()
         if ctype != b"IHDR":
             raise self._err(
-                f"第一个块应为 IHDR，实际为 {self._cname(ctype)}", 8
+                f"第一个块应为 IHDR，实际为 {self._cname(ctype)}", pos
             )
-        if len(payload) != 13:
+        if length != 13:
             raise self._err(
-                f"IHDR 长度应为 13 字节，实际 {len(payload)} 字节", 8
+                f"IHDR 长度应为 13 字节，实际 {length} 字节", pos
             )
+        payload = self._read_exact(length)
+        crc_calc = zlib.crc32(payload, zlib.crc32(ctype)) & 0xFFFFFFFF
+        self._check_crc(ctype, crc_calc, pos + 8 + length)
         (
             self.width,
             self.height,
@@ -178,7 +200,7 @@ class PNGImage:
             interlace,
         ) = struct.unpack(">IIBBBBB", payload)
         if self.width == 0 or self.height == 0:
-            raise self._err(f"IHDR 尺寸非法：{self.width}×{self.height}", 8)
+            raise self._err(f"IHDR 尺寸非法：{self.width}×{self.height}", pos)
         if (
             self.width > MAX_DIMENSION
             or self.height > MAX_DIMENSION
@@ -187,29 +209,47 @@ class PNGImage:
             raise self._err(
                 f"图像尺寸 {self.width}×{self.height} 超出工具限制"
                 f"（单边≤{MAX_DIMENSION}，总像素≤{MAX_PIXELS}）",
-                8,
+                pos,
             )
         if bit_depth != 8:
-            raise self._err(f"位深度应为 8，实际为 {bit_depth}", 8)
+            raise self._err(f"位深度应为 8，实际为 {bit_depth}", pos)
         if color_type != 0:
             raise self._err(
-                f"颜色类型应为 0（灰度），实际为 {color_type}", 8
+                f"颜色类型应为 0（灰度），实际为 {color_type}", pos
             )
         if compression != 0:
-            raise self._err(f"压缩方式应为 0，实际为 {compression}", 8)
+            raise self._err(f"压缩方式应为 0，实际为 {compression}", pos)
         if filter_method != 0:
-            raise self._err(f"滤波方式应为 0，实际为 {filter_method}", 8)
+            raise self._err(f"滤波方式应为 0，实际为 {filter_method}", pos)
         if interlace != 0:
             raise self._err(
-                f"要求非隔行扫描（interlace=0），实际 interlace={interlace}", 8
+                f"要求非隔行扫描（interlace=0），实际 interlace={interlace}", pos
             )
-        return pos
+        return self._f.tell()
 
     # ---- 行迭代 ----
 
     def rows(self):
         """逐行产出像素（bytes，长度=width）。耗尽即校验到文件末尾。"""
         return self._iter_rows()
+
+    def _drain_rows(self, buf, prev, rows_left, chunk_off):
+        """从解压缓冲中取出完整行并反滤波、产出。返回剩余行数。"""
+        stride = self.width + 1
+        while rows_left and len(buf) >= stride:
+            ftype = buf[0]
+            row = bytearray(buf[1:stride])
+            del buf[:stride]
+            row_no = self.height - rows_left
+            if ftype > 4:
+                raise self._err(
+                    f"第 {row_no} 行滤波类型 {ftype} 非法（应为 0~4）",
+                    chunk_off,
+                )
+            _unfilter(ftype, row, prev)
+            prev = row
+            rows_left -= 1
+            yield bytes(row), prev, rows_left
 
     def _iter_rows(self):
         stride = self.width + 1  # 滤波字节 + 一行像素
@@ -218,54 +258,63 @@ class PNGImage:
         rows_left = self.height
         decomp = zlib.decompressobj()
         stream_done = False
-        pos = self._chunks_pos
         while True:
-            ctype, payload, pos = self._read_chunk(pos)
-            chunk_off = pos - 12 - len(payload)
+            ctype, length, chunk_off = self._read_chunk_header()
             if ctype == b"IDAT":
-                if stream_done:
-                    if payload:
-                        raise self._err(
-                            "解压长度与尺寸不符：zlib 流已结束，"
-                            "IDAT 中仍有多余数据",
-                            chunk_off,
-                        )
-                    continue
-                feed = payload
-                while feed:
-                    try:
-                        # max_length 限制单次产出，解压缓冲不随图高增长
-                        out = decomp.decompress(feed, stride * 4)
-                    except zlib.error as e:
-                        raise self._err(f"zlib 解压失败：{e}", chunk_off) from e
-                    buf += out
-                    if decomp.eof:
-                        stream_done = True
-                        if decomp.unused_data:
-                            raise self._err(
-                                "解压长度与尺寸不符：zlib 流结束后存在多余数据",
-                                chunk_off,
-                            )
-                        feed = b""
-                    else:
-                        feed = decomp.unconsumed_tail
-                    while rows_left and len(buf) >= stride:
-                        ftype = buf[0]
-                        row = bytearray(buf[1:stride])
-                        del buf[:stride]
-                        row_no = self.height - rows_left
-                        if ftype > 4:
-                            raise self._err(
-                                f"第 {row_no} 行滤波类型 {ftype} 非法（应为 0~4）",
-                                chunk_off,
-                            )
-                        _unfilter(ftype, row, prev)
-                        prev = row
-                        rows_left -= 1
-                        yield bytes(row)
+                if stream_done and length:
+                    raise self._err(
+                        "解压长度与尺寸不符：zlib 流已结束，"
+                        "IDAT 中仍有多余数据",
+                        chunk_off,
+                    )
+                # 增量读取该 IDAT 的数据区，CRC 随读随算，
+                # 任何时刻驻留数据不超过 READ_CHUNK。
+                remaining = length
+                crc_calc = zlib.crc32(ctype) & 0xFFFFFFFF
+                zlib_err = None
+                while remaining:
+                    part = self._read_exact(min(READ_CHUNK, remaining))
+                    remaining -= len(part)
+                    crc_calc = zlib.crc32(part, crc_calc) & 0xFFFFFFFF
+                    if stream_done or zlib_err is not None:
+                        continue
+                    feed = memoryview(part)
+                    while feed:
+                        try:
+                            # max_length 限制单次产出，解压缓冲不随图高增长
+                            out = decomp.decompress(feed, stride * 4)
+                        except zlib.error as e:
+                            # 记录但先读完整个块并核对 CRC：CRC 是对该块
+                            # 数据完整性的权威判定，且能给出精确文件偏移
+                            zlib_err = e
+                            break
+                        buf += out
+                        if decomp.eof:
+                            stream_done = True
+                            if decomp.unused_data:
+                                raise self._err(
+                                    "解压长度与尺寸不符：zlib 流结束后存在多余数据",
+                                    chunk_off,
+                                )
+                            feed = memoryview(b"")
+                        else:
+                            # 只可能保留本块（≤READ_CHUNK）内未消费的尾部
+                            feed = decomp.unconsumed_tail
+                        for row, prev, rows_left in self._drain_rows(
+                            buf, prev, rows_left, chunk_off
+                        ):
+                            yield row
+                # 先核对 CRC：CRC 错则直接判定该块损坏（优先于 zlib 报错）
+                self._check_crc(ctype, crc_calc, chunk_off + 8 + length)
+                if zlib_err is not None:
+                    raise self._err(
+                        f"zlib 解压失败：{zlib_err}", chunk_off
+                    ) from zlib_err
             elif ctype == b"IEND":
-                if payload:
+                if length:
                     raise self._err("IEND 块不应携带数据", chunk_off)
+                crc_calc = zlib.crc32(ctype) & 0xFFFFFFFF
+                self._check_crc(ctype, crc_calc, chunk_off + 8)
                 if rows_left:
                     raise self._err(
                         f"解压长度与尺寸不符：按 {self.width}×{self.height} 还差 "
@@ -283,9 +332,11 @@ class PNGImage:
                         "字节不足一行的数据",
                         chunk_off,
                     )
-                if pos != len(self._data):
+                tail = self._f.read(1)
+                if tail:
                     raise self._err(
-                        f"IEND 之后存在 {len(self._data) - pos} 字节多余数据", pos
+                        f"IEND 之后存在多余数据（首字节 0x{tail[0]:02X}）",
+                        self._f.tell() - 1,
                     )
                 return
             elif ctype == b"IHDR":
@@ -299,7 +350,15 @@ class PNGImage:
                     f"遇到无法识别的关键块 {self._cname(ctype)}，无法安全忽略",
                     chunk_off,
                 )
-            # 其余辅助块：CRC 已校验，内容与本工具无关，忽略
+            else:
+                # 辅助块：内容与本工具无关，增量读完丢弃，但 CRC 必须校验
+                remaining = length
+                crc_calc = zlib.crc32(ctype) & 0xFFFFFFFF
+                while remaining:
+                    part = self._read_exact(min(READ_CHUNK, remaining))
+                    remaining -= len(part)
+                    crc_calc = zlib.crc32(part, crc_calc) & 0xFFFFFFFF
+                self._check_crc(ctype, crc_calc, chunk_off + 8 + length)
 
 
 class StreamingPNGWriter:
@@ -352,6 +411,8 @@ def encode_png(width, height, rows, filter_types=None, level=6, idat_chunk_size=
 
     filter_types: 每行滤波类型序列，循环取用；缺省全 0。
     idat_chunk_size: IDAT 分块大小；缺省单个 IDAT。
+    注意：本函数为离线工具/测试用，会把整图原始数据驻留内存；
+    线上解码走 PNGImage 的流式路径，不受此限制。
     """
     raw = bytearray()
     prev = bytes(width)

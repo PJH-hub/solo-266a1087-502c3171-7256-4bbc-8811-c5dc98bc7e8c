@@ -61,14 +61,15 @@ def create_app():
         f2 = request.files.get("file2")
         if not f1 or not f1.filename or not f2 or not f2.filename:
             return render_template("error.html", message="请同时选择两张 PNG 图。"), 400
-        data1 = f1.read()
-        data2 = f2.read()
+        # 直接把上传流交给流式解码器：整份文件（含十几 MiB 的单个
+        # IDAT）不读进内存，128 MiB 地址空间限额下也不会因驻留两份
+        # 上传数据而耗尽内存。
         _cleanup_diffs()
         token = secrets.token_hex(16)
         diff_path = os.path.join(DIFF_DIR, token + ".png")
         try:
             with open(diff_path, "wb") as out:
-                result = compare_pngs(data1, data2, out)
+                result = compare_pngs(f1.stream, f2.stream, out)
         except (PNGError, CompareError) as e:
             # 本次不给差异结果：删除不完整的差异文件
             try:

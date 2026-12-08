@@ -4,3 +4,15 @@ services:
     ports:
       - "8000:8000"
     restart: unless-stopped
+    # 复现线上约束：单容器内存上限 128 MiB。
+    # 应用全程流式解码/比对，在此限额下可处理含十几 MiB 单 IDAT 的大图。
+    mem_limit: 128m
+    memswap_limit: 128m
+    environment:
+      # 差异图写出目录（挂载为卷，避免写容器层）
+      PNGDIFF_DIR: /data/pngdiff
+    volumes:
+      - pngdiff_data:/data/pngdiff
+
+volumes:
+  pngdiff_data:

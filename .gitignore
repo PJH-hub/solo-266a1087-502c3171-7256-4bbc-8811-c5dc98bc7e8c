@@ -1,3 +1,6 @@
 __pycache__/
 *.pyc
 .venv/
+
+# 大版样（2048×8192）为本地生成产物，用 `python3 -m samples.make_plate_samples` 生成
+samples/plate_*.png
