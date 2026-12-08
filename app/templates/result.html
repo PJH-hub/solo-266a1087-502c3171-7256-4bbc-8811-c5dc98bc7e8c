@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>比对结果</title>
+<style>
+  body { font-family: system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
+         max-width: 720px; margin: 2rem auto; padding: 0 1rem; color: #222; }
+  .card { border: 1px solid #ddd; border-radius: 8px; padding: 1rem 1.25rem; margin: 1rem 0; }
+  .num { font-size: 2.2rem; font-weight: 700; }
+  .ok { color: #2ec27e; } .bad { color: #e01b24; }
+  a.btn { display: inline-block; padding: .5rem 1.2rem; border-radius: 6px;
+          background: #1a5fb4; color: #fff; text-decoration: none; }
+  a.btn:hover { background: #1c71d8; }
+  .hint { color: #666; font-size: .9rem; }
+</style>
+</head>
+<body>
+<h1>比对结果</h1>
+<div class="card">
+  <p>两张图均已完整校验到文件末尾。尺寸：{{ width }}×{{ height }}（共 {{ total }} 像素）。</p>
+  <p>差异像素数：
+    <span class="num {{ 'ok' if count == 0 else 'bad' }}">{{ count }}</span>
+    （占 {{ ratio }}%）
+  </p>
+  {% if count == 0 %}
+  <p>两张图像素完全一致。</p>
+  {% else %}
+  <p>差异图中以<span class="bad">白色</span>标出改动像素，未改动处为黑色。</p>
+  {% endif %}
+  <p><a class="btn" href="/diff/{{ token }}">下载黑白差异图（PNG）</a></p>
+</div>
+<p><a href="/">再比一组</a></p>
+<p class="hint">差异图临时保留，过期自动清理。</p>
+</body>
+</html>

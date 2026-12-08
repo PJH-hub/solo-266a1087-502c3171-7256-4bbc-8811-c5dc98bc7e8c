@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>版样差异比对</title>
+<style>
+  body { font-family: system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
+         max-width: 720px; margin: 2rem auto; padding: 0 1rem; color: #222; }
+  h1 { font-size: 1.5rem; }
+  .card { border: 1px solid #ddd; border-radius: 8px; padding: 1rem 1.25rem; margin: 1rem 0; }
+  label { display: block; margin: .75rem 0; font-weight: 600; }
+  input[type=file] { display: block; margin-top: .35rem; font-weight: 400; }
+  button { padding: .5rem 1.4rem; font-size: 1rem; border: 0; border-radius: 6px;
+           background: #1a5fb4; color: #fff; cursor: pointer; }
+  button:hover { background: #1c71d8; }
+  .hint { color: #666; font-size: .9rem; }
+  ul { padding-left: 1.2rem; }
+  code { background: #f3f3f3; padding: 0 .3em; border-radius: 4px; }
+</style>
+</head>
+<body>
+<h1>版样差异比对</h1>
+<div class="card">
+  <form method="post" action="/compare" enctype="multipart/form-data">
+    <label>图1（基准版样）
+      <input type="file" name="file1" accept=".png,image/png" required>
+    </label>
+    <label>图2（待比对版样）
+      <input type="file" name="file2" accept=".png,image/png" required>
+    </label>
+    <button type="submit">开始比对</button>
+  </form>
+</div>
+<p class="hint">
+  要求：两张同尺寸、不透明、8 位、非隔行的灰度 PNG。
+  滤波方式或 IDAT 分块不同不影响结果，只有像素不同才计入差异。
+  两张图都完整校验到文件末尾后，才会给出差异像素数与差异图下载入口（白色标出改动）。
+</p>
+{% if samples %}
+<div class="card">
+  <strong>示例文件</strong>
+  <ul>
+    {% for s in samples %}<li><a href="/samples/{{ s }}"><code>{{ s }}</code></a></li>{% endfor %}
+  </ul>
+  <p class="hint">
+    <code>sampleA.png</code> 与 <code>sampleB.png</code> 像素相同、编码不同（应得 0 处差异）；
+    <code>sampleC.png</code> 与 A 相差 1 个像素；
+    <code>sampleD_truncated.png</code> 尾部被截断（应报图2/图1 截断错误）。
+  </p>
+</div>
+{% endif %}
+</body>
+</html>
